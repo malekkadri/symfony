@@ -11,6 +11,7 @@
 
 namespace Symfony\Component\JsonPath\Tests;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\JsonPath\JsonPath;
 use Symfony\Component\JsonPath\JsonPathUtils;
@@ -139,6 +140,7 @@ class JsonPathUtilsTest extends TestCase
             $resource
         );
 
+        rewind($resource);
         $fullJson = stream_get_contents($resource);
         fclose($resource);
 
@@ -146,6 +148,25 @@ class JsonPathUtilsTest extends TestCase
         $this->assertEquals([
             new JsonPathToken(TokenType::Name, 'unknown'),
         ], $reduced['tokens']);
+    }
+
+    public function testDoesNotReduceSinglePropertyOfLongStream()
+    {
+        // the property is found in the first chunk the stream is read by, but the document is longer
+        $json = json_encode(['a' => 1, 'b' => str_repeat('x', 10000)]);
+        $resource = fopen('php://memory', 'r+');
+        fwrite($resource, $json);
+        rewind($resource);
+
+        $reduced = JsonPathUtils::findSmallestDeserializableStringAndPath(
+            JsonPathTokenizer::tokenize(new JsonPath('$.a')),
+            $resource
+        );
+
+        fclose($resource);
+
+        $this->assertSame($json, $reduced['json']);
+        $this->assertEquals([new JsonPathToken(TokenType::Name, 'a')], $reduced['tokens']);
     }
 
     public function testDoesNotReduceOnUnknownIndex()
@@ -173,6 +194,24 @@ class JsonPathUtilsTest extends TestCase
             new JsonPathToken(TokenType::Bracket, '123'),
             new JsonPathToken(TokenType::Name, 'title'),
         ], $reduced['tokens']);
+    }
+
+    #[DataProvider('provideCommaSeparatedValues')]
+    public function testParseCommaSeparatedValues(string $expr, array $expected)
+    {
+        $this->assertSame($expected, JsonPathUtils::parseCommaSeparatedValues($expr));
+    }
+
+    public static function provideCommaSeparatedValues(): iterable
+    {
+        yield 'empty input' => ['', []];
+        yield 'single value' => ['a', ['a']];
+        yield 'trailing comma' => ['a,', ['a', '']];
+        yield 'empty part' => ['a, ,b', ['a', '', 'b']];
+        yield 'comma in brackets' => ["@['a','b'],1", ["@['a','b']", '1']];
+        yield 'comma in parentheses' => ['?match(@.a, "b"),1', ['?match(@.a, "b")', '1']];
+        yield 'comma and parenthesis in quotes' => ['"a,(",\'b)\'', ['"a,("', "'b)'"]];
+        yield 'escaped quote' => ['"a\",(",b', ['"a\",("', 'b']];
     }
 
     /**

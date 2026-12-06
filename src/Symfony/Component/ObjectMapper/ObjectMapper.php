@@ -13,6 +13,7 @@ namespace Symfony\Component\ObjectMapper;
 
 use Psr\Container\ContainerInterface;
 use Symfony\Component\ObjectMapper\Condition\ClassRuleConditionCallableInterface;
+use Symfony\Component\ObjectMapper\Exception\LogicException;
 use Symfony\Component\ObjectMapper\Exception\MappingException;
 use Symfony\Component\ObjectMapper\Exception\MappingTransformException;
 use Symfony\Component\ObjectMapper\Exception\NoSuchCallableException;
@@ -30,6 +31,7 @@ use Symfony\Component\ObjectMapper\Metadata\ReflectionObjectMapperMetadataFactor
 use Symfony\Component\ObjectMapper\Metadata\ReflectionPropertyMetadataFactory;
 use Symfony\Component\ObjectMapper\Metadata\ReflectionPropertyNameCollectionFactory;
 use Symfony\Component\PropertyAccess\Exception\NoSuchPropertyException as PropertyAccessorNoSuchPropertyException;
+use Symfony\Component\PropertyAccess\PropertyAccessor;
 use Symfony\Component\PropertyAccess\PropertyAccessorInterface;
 use Symfony\Component\VarExporter\LazyObjectInterface;
 
@@ -42,6 +44,8 @@ use Symfony\Component\VarExporter\LazyObjectInterface;
  */
 final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInterface
 {
+    use ClassHierarchyTrait;
+
     /**
      * Tracks recursive references.
      */
@@ -120,12 +124,19 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
             throw new MappingException(\sprintf('Mapping target not found for source "%s".', get_debug_type($source)));
         }
 
-        if (\is_string($target) && !class_exists($target)) {
-            throw new MappingException(\sprintf('Mapping target class "%s" does not exist for source "%s".', $target, get_debug_type($source)));
+        if (\is_string($target)) {
+            if (!class_exists($target) && !interface_exists($target)) {
+                throw new MappingException(\sprintf('Mapping target class "%s" does not exist for source "%s".', $target, get_debug_type($source)));
+            }
+
+            $targetRefl = $this->getReflectionClass($target);
+            if ($targetRefl->isInterface() || $targetRefl->isAbstract()) {
+                $target = $this->resolveConcreteTarget($source, $target);
+            }
         }
 
         $targetRefl = $this->getReflectionClass($target);
-        $declaredTarget = $mappedTarget = $mappingToObject ? $target : $targetRefl->newInstanceWithoutConstructor();
+        $declaredTarget = $mappedTarget = \is_object($target) ? $target : $targetRefl->newInstanceWithoutConstructor();
         $classMetadata = $this->classMetadataFactory->create($source, $declaredTarget);
         $pairMetadata = &$this->propertyMetadata[$source::class][$declaredTarget::class];
 
@@ -193,7 +204,7 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
 
                 $fn = null;
                 $isClassRule = false;
-                if ($if) {
+                if ($if && true !== $if) {
                     $fn = $this->getCallable($if, $this->conditionCallableLocator, ConditionCallableInterface::class);
                     $isClassRule = $fn instanceof ClassRuleConditionCallableInterface;
                     if ($isClassRule && !$this->call($fn, null, $source, $mappedTarget)) {
@@ -220,7 +231,7 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
                 // a later mapping of the same property must not write into an object copied as is from the source
                 $mergeTargets[$targetPropertyName] = \is_object($value) && $value !== $sourceValue ? $value : null;
                 $explicitTargets[$targetPropertyName] = true;
-                $this->storeValue($targetPropertyName, $mapToProperties, $ctorArguments, $value, $writable);
+                $this->storeValue($targetPropertyName, $mapToProperties, $ctorArguments, $value, $writable, $propertyMapping['targetSetter'], $targetName);
             }
 
             if ($propertyMetadata['mappings']) {
@@ -232,13 +243,17 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
                     continue;
                 }
 
-                if (null !== $propertyMetadata['initializedKey'] && !\array_key_exists($propertyMetadata['initializedKey'], $sourceVars ??= (array) $source)) {
+                if (null !== $propertyMetadata['initializedKey'] && !\array_key_exists($propertyMetadata['initializedKey'], $sourceVars ??= get_mangled_object_vars($source))) {
                     continue;
                 }
 
                 $writable = $writeDirectly && $propertyMetadata['targetWritable'];
-                $implicitValues[$propertyName] = [$this->getSourceValue($source, $mappedTarget, $this->getRawValue($source, $propertyName, $propertyMetadata['sourceDeclared'], $propertyMetadata['readability']), $objectMap, $propertyMetadata['sameNameMapping'], $propertyMetadata['targetPropertyClass'], $declaredTarget, $propertyName, $ctorArguments, $writable), $writable];
+                $implicitValues[$propertyName] = [$this->getSourceValue($source, $mappedTarget, $this->getRawValue($source, $propertyName, $propertyMetadata['sourceDeclared'], $propertyMetadata['readability']), $objectMap, $propertyMetadata['sameNameMapping'], $propertyMetadata['targetPropertyClass'], $declaredTarget, $propertyName, $ctorArguments, $writable), $writable, $propertyMetadata['targetSetter']];
 
+                continue;
+            }
+
+            if (!$this->mayHoldNestedSource($source, $this->getPropertyFromHierarchy($this->getReflectionClass($classMetadata['readMetadataFromTarget'] ? $declaredTarget : $source), $propertyName), $targetName)) {
                 continue;
             }
 
@@ -259,9 +274,9 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
             }
         }
 
-        foreach ($implicitValues as $propertyName => [$value, $writable]) {
+        foreach ($implicitValues as $propertyName => [$value, $writable, $setter]) {
             if (!isset($explicitTargets[$propertyName])) {
-                $this->storeValue($propertyName, $mapToProperties, $ctorArguments, $value, $writable);
+                $this->storeValue($propertyName, $mapToProperties, $ctorArguments, $value, $writable, $setter, $targetName);
             }
         }
 
@@ -287,6 +302,11 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
                 continue;
             }
 
+            // a public(set) readonly property can be written only once
+            if (isset($classMetadata['readOnlyProperties'][$property]) && $targetRefl->getProperty($property)->isInitialized($mappedTarget)) {
+                continue;
+            }
+
             try {
                 $mappedTarget->{$property} = $value;
             } catch (\TypeError $e) {
@@ -304,7 +324,7 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
 
     /**
      * @param PropertyReadability::* $readability
-     * @param ?array                 $sourceVars  the array cast of the source, computed on first use and shared by the whole map() call
+     * @param ?array                 $sourceVars  the properties of the source as get_mangled_object_vars() returns them, computed on first use and shared by the whole map() call
      */
     private function isReadable(object $source, string $propertyName, int $readability, ?array &$sourceVars): bool
     {
@@ -312,9 +332,24 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
             PropertyReadability::ACCESSOR => $this->propertyAccessor->isReadable($source, $propertyName),
             PropertyReadability::ALWAYS => true,
             PropertyReadability::NEVER => false,
-            PropertyReadability::INITIALIZED => \array_key_exists($propertyName, $sourceVars ??= (array) $source) || isset($source->{$propertyName}),
+            PropertyReadability::INITIALIZED => \array_key_exists($propertyName, $sourceVars ??= get_mangled_object_vars($source)) || isset($source->{$propertyName}),
             PropertyReadability::DYNAMIC => property_exists($source, $propertyName) || isset($source->{$propertyName}),
         };
+    }
+
+    private function mayHoldNestedSource(object $source, ?\ReflectionProperty $property, string $targetName): bool
+    {
+        if (!$property || $property->hasHooks() || !$property->getDeclaringClass()->isInstance($source)) {
+            return true;
+        }
+
+        if (!$property->isInitialized($source)) {
+            return false;
+        }
+
+        $value = $property->getValue($source);
+
+        return \is_object($value) && array_any($this->metadataFactory->create($value), static fn (Mapping $m): bool => \is_string($m->target) && is_a($targetName, $m->target, true));
     }
 
     /**
@@ -376,6 +411,10 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
                     return $mapper->map($value, $mergeInto);
                 }
 
+                if (!self::canBeLazy($refl)) {
+                    return $mapper->map($value, $mapTo->target);
+                }
+
                 return $refl->newLazyGhost(function ($target) use ($mapper, $value, $objectMap) {
                     $previousMap = $this->objectMap;
                     $this->objectMap = $objectMap;
@@ -422,11 +461,12 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
      * Store the value either the constructor arguments or as a property to be mapped.
      *
      * A property that cannot be written with an assignment is written by the PropertyAccessor, or dropped right away when there is none.
+     * Without a PropertyAccessor, a property that only a setter can write is an error.
      *
      * @param array<string, array{mixed, bool}> $mapToProperties
      * @param array<string, mixed>              $ctorArguments
      */
-    private function storeValue(string $propertyName, array &$mapToProperties, array &$ctorArguments, mixed $value, bool $writable): void
+    private function storeValue(string $propertyName, array &$mapToProperties, array &$ctorArguments, mixed $value, bool $writable, ?string $setter, string $targetClass): void
     {
         if (\array_key_exists($propertyName, $ctorArguments)) {
             $ctorArguments[$propertyName] = $value;
@@ -436,6 +476,8 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
 
         if ($writable || $this->propertyAccessor) {
             $mapToProperties[$propertyName] = [$value, $writable];
+        } elseif (null !== $setter) {
+            throw new LogicException(\sprintf('The "%s::$%s" property can only be written with "%s()", which requires a property accessor. ', $targetClass, $propertyName, $setter).(class_exists(PropertyAccessor::class) ? 'Pass a property accessor to the object mapper, or enable "property_access" in your configuration.' : 'Try running "composer require symfony/property-access".'));
         }
     }
 
@@ -460,7 +502,11 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
     {
         $mapTo = null;
         foreach ($metadata as $mapAttribute) {
-            if (($if = $mapAttribute->if) && ($fn = $this->getCallable($if, $this->conditionCallableLocator, ConditionCallableInterface::class)) && !$this->call($fn, $value, $source, $target)) {
+            if (false === $mapAttribute->if) {
+                continue;
+            }
+
+            if (($if = $mapAttribute->if) && true !== $if && ($fn = $this->getCallable($if, $this->conditionCallableLocator, ConditionCallableInterface::class)) && !$this->call($fn, $value, $source, $target)) {
                 continue;
             }
 
@@ -601,5 +647,51 @@ final class ObjectMapper implements ObjectMapperInterface, ObjectMapperAwareInte
         $clone->pendingConstruction = null;
 
         return $clone;
+    }
+
+    /**
+     * PHP cannot make an object lazy when its class or one of its parents is internal, except stdClass.
+     */
+    private static function canBeLazy(\ReflectionClass $class): bool
+    {
+        do {
+            if ($class->isInternal() && \stdClass::class !== $class->name) {
+                return false;
+            }
+        } while ($class = $class->getParentClass());
+
+        return true;
+    }
+
+    /**
+     * Finds the class to instantiate when the caller asks for an abstract class or an interface.
+     *
+     * @param class-string $target
+     *
+     * @return class-string
+     */
+    private function resolveConcreteTarget(object $source, string $target): string
+    {
+        $candidates = [];
+        foreach ($this->metadataFactory->create($source) as $mapping) {
+            if (\is_string($mapping->target) && is_a($mapping->target, $target, true) && class_exists($mapping->target)
+                && !$this->getReflectionClass($mapping->target)->isAbstract()
+                && $this->getMapTarget([$mapping], null, $source, null)
+            ) {
+                $candidates[$mapping->target] = true;
+            }
+        }
+
+        $candidates = array_keys($candidates);
+
+        if (1 === \count($candidates)) {
+            return $candidates[0];
+        }
+
+        if (!$candidates) {
+            throw new MappingException(\sprintf('Cannot map "%1$s" to "%2$s": no subclass of "%2$s" maps from it.', get_debug_type($source), $target));
+        }
+
+        throw new MappingException(\sprintf('Ambiguous mapping for "%s" to "%s": "%s" match.', get_debug_type($source), $target, implode('", "', $candidates)));
     }
 }

@@ -56,7 +56,7 @@ final class JsonSchemaDumper
     private bool $inListItem = false;
 
     /**
-     * @param array<array<string, mixed>>             $parameterSchemas additional JSON Schema fragments included as anyOf options for scalar nodes
+     * @param array<array<string, mixed>>             $parameterSchemas additional JSON Schema fragments included as anyOf options for scalar and structural nodes
      * @param (\Closure(string $alias): ?string)|null $resolveAlias     returns the "$ref" pointer to the schema of the configuration rooted at the given name, or null when unknown
      */
     public function __construct(
@@ -111,8 +111,9 @@ final class JsonSchemaDumper
                     'additionalProperties' => $prototypeSchema,
                 ];
 
-                if ($node->getMinNumberOfElements()) {
-                    $schema['minProperties'] = $node->getMinNumberOfElements();
+                if ($min = $node->getMinNumberOfElements()) {
+                    $schema['minProperties'] = $min;
+                    $schema['minItems'] = $min;
                 }
 
                 // A normalization closure rewrites the input before the key-attribute
@@ -128,6 +129,12 @@ final class JsonSchemaDumper
                     }
 
                     $schema = ['anyOf' => [$schema, $listSchema]];
+                } elseif ($wrappedTypes = $node->getAttribute('wraps_scalars_into_list')) {
+                    // acceptAndWrap() wraps a scalar into a list of one item, so a list of such scalars is valid too
+                    $schema = ['anyOf' => [$schema, [
+                        '$ref' => $node->isNullable() ? '#/$defs/types/array_null' : '#/$defs/types/array',
+                        'items' => $this->dumpTypes($wrappedTypes),
+                    ]]];
                 }
             } else {
                 $schema = [
@@ -139,7 +146,7 @@ final class JsonSchemaDumper
                     $schema['minItems'] = $node->getMinNumberOfElements();
                 }
 
-                if (null !== $node->getAttribute('wraps_arrays_into')) {
+                if (null !== $this->wrapsArraysInto($node)) {
                     $schema = ['anyOf' => [$schema, $this->dumpWrappedMap($node)]];
                 }
             }
@@ -147,7 +154,7 @@ final class JsonSchemaDumper
             $schema = ['$ref' => $node->isNullable() ? '#/$defs/types/object_null' : '#/$defs/types/object'];
             $schema = [...$schema, ...$this->dumpArrayNodeProperties($node)];
 
-            if (null !== $key = $node->getAttribute('wraps_arrays_into')) {
+            if (null !== $key = $this->wrapsArraysInto($node)) {
                 $schema = ['anyOf' => [$schema, ...$this->dumpWrappedArrays($node, $key, $schema)]];
             }
 
@@ -198,30 +205,19 @@ final class JsonSchemaDumper
         }
 
         if ($node instanceof BaseNode) {
-            $normalizedTypes = array_diff($node->getNormalizedTypes(), [ExprBuilder::TYPE_ANY, ExprBuilder::TYPE_ARRAY]);
+            /** @var list<ExprBuilder::TYPE_*> $acceptedTypes */
+            $acceptedTypes = $node->getAttribute('_json_schema_accepted_types') ?? [];
+            $normalizedTypes = array_diff([
+                ...$node->getNormalizedTypes(),
+                ...$acceptedTypes,
+            ], [ExprBuilder::TYPE_ANY, ExprBuilder::TYPE_ARRAY]);
 
             if (isset($schema['type']) && $node->hasDefaultValue() && null === $node->getDefaultValue()) {
                 $normalizedTypes[] = 'null';
             }
 
             if ($normalizedTypes && !$acceptsAnyValue) {
-                $normalizedTypesSchema = [
-                    'type' => array_values(
-                        array_unique(
-                            array_merge(
-                                ...array_map(static fn ($type) => match ($type) {
-                                    ExprBuilder::TYPE_INT => ['integer'],
-                                    ExprBuilder::TYPE_STRING => ['string'],
-                                    ExprBuilder::TYPE_BOOL => ['boolean'],
-                                    ExprBuilder::TYPE_ARRAY => ['array', 'object'],
-                                    ExprBuilder::TYPE_NULL => ['null'],
-                                    ExprBuilder::TYPE_BACKED_ENUM => ['string'],
-                                    ExprBuilder::TYPE_ANY => throw new \UnexpectedValueException('TYPE_ANY is not expected as normalized type.'),
-                                }, $normalizedTypes),
-                            ),
-                        ),
-                    ),
-                ];
+                $normalizedTypesSchema = $this->dumpTypes($normalizedTypes);
                 if (isset($schema['anyOf'])) {
                     $schema['anyOf'][] = $normalizedTypesSchema;
                 } else {
@@ -230,7 +226,7 @@ final class JsonSchemaDumper
             }
 
             if ($node->hasDefaultValue() && !($node instanceof ArrayNode && [] === $node->getDefaultValue())) {
-                $schema['default'] = $node->getDefaultValue();
+                $schema['default'] = $this->dumpDefaultValue($node->getDefaultValue());
             }
 
             if ($node->getInfo()) {
@@ -258,6 +254,30 @@ final class JsonSchemaDumper
         }
 
         return $schema;
+    }
+
+    /**
+     * @param array<ExprBuilder::TYPE_*> $types
+     */
+    private function dumpTypes(array $types): array
+    {
+        return [
+            'type' => array_values(
+                array_unique(
+                    array_merge(
+                        ...array_map(static fn ($type) => match ($type) {
+                            ExprBuilder::TYPE_INT => ['integer'],
+                            ExprBuilder::TYPE_STRING => ['string'],
+                            ExprBuilder::TYPE_BOOL => ['boolean'],
+                            ExprBuilder::TYPE_ARRAY => ['array', 'object'],
+                            ExprBuilder::TYPE_NULL => ['null'],
+                            ExprBuilder::TYPE_BACKED_ENUM => ['string'],
+                            ExprBuilder::TYPE_ANY => throw new \UnexpectedValueException('TYPE_ANY is not expected as normalized type.'),
+                        }, $types),
+                    ),
+                ),
+            ),
+        ];
     }
 
     private function dumpPrototype(PrototypedArrayNode $node): array
@@ -455,11 +475,42 @@ final class JsonSchemaDumper
             $this->inListItem = $inListItem;
         }
 
-        if ($node->getMinNumberOfElements()) {
-            $schema['minProperties'] = $node->getMinNumberOfElements();
+        if ($min = $node->getMinNumberOfElements()) {
+            $schema['minProperties'] = $min;
+            $schema['minItems'] = $min;
         }
 
         return $schema;
+    }
+
+    private function wrapsArraysInto(ArrayNode $node): ?string
+    {
+        if (null !== $key = $node->getAttribute('wraps_arrays_into')) {
+            return $key;
+        }
+
+        if (null === $key = $node->getAttribute('_json_schema_wraps_arrays_into')) {
+            return null;
+        }
+
+        if (!isset($node->getChildren()[$key])) {
+            throw new \LogicException(\sprintf('The "_json_schema_wraps_arrays_into" hint cannot wrap arrays into "%s" as it is not a child of the node at path "%s".', $key, $node->getPath()));
+        }
+
+        return $key;
+    }
+
+    private function dumpDefaultValue(mixed $value): mixed
+    {
+        if (\is_array($value)) {
+            return array_map($this->dumpDefaultValue(...), $value);
+        }
+
+        if ($value instanceof \UnitEnum && !$value instanceof \BackedEnum) {
+            return \sprintf('!php/enum %s::%s', $value::class, $value->name);
+        }
+
+        return $value;
     }
 
     /** @return array<string, mixed> */
@@ -469,6 +520,8 @@ final class JsonSchemaDumper
             return self::PARAMETERIZABLE_DEFS;
         }
 
-        return array_map(fn ($def) => ['anyOf' => [$def, ...$this->parameterSchemas]], self::PARAMETERIZABLE_DEFS);
+        $structuralDefs = array_intersect_key(self::STRUCTURAL_DEFS, array_flip(['array', 'array_null', 'object', 'object_null']));
+
+        return array_map(fn ($def) => ['anyOf' => [$def, ...$this->parameterSchemas]], [...self::PARAMETERIZABLE_DEFS, ...$structuralDefs]);
     }
 }

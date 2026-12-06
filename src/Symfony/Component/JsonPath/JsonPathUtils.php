@@ -82,7 +82,7 @@ final class JsonPathUtils
         }
 
         return [
-            'json' => stream_get_contents($json, $currentLength, $currentOffset ?: -1),
+            'json' => stream_get_contents($json, $currentLength, $currentOffset),
             'tokens' => $remainingTokens,
         ];
     }
@@ -117,7 +117,7 @@ final class JsonPathUtils
                     't' => "\t",
                     'u' => self::unescapeUnicodeSequence($str, $i),
                     $quoteChar => $quoteChar,
-                    default => throw new JsonCrawlerException('', \sprintf('Invalid escape sequence "\\%s" in %s-quoted string.', $str[$i + 1], "'" === $quoteChar ? 'single' : 'double')),
+                    default => throw new JsonCrawlerException('', \sprintf('Invalid escape sequence "\\%s" in %s-quoted string', $str[$i + 1], "'" === $quoteChar ? 'single' : 'double')),
                 };
 
                 ++$i;
@@ -132,7 +132,7 @@ final class JsonPathUtils
     private static function unescapeUnicodeSequence(string $str, int &$i): string
     {
         if (!isset($str[$i + 5]) || !ctype_xdigit(substr($str, $i + 2, 4))) {
-            throw new JsonCrawlerException('', 'Invalid unicode escape sequence.');
+            throw new JsonCrawlerException('', 'Invalid unicode escape sequence');
         }
 
         $codepoint = hexdec(substr($str, $i + 2, 4));
@@ -155,7 +155,7 @@ final class JsonPathUtils
         }
 
         if (false === $chr = mb_chr($codepoint, 'UTF-8')) {
-            throw new JsonCrawlerException('', \sprintf('Invalid Unicode codepoint: U+%04X.', $codepoint));
+            throw new JsonCrawlerException('', \sprintf('Invalid Unicode codepoint: U+%04X', $codepoint));
         }
 
         return $chr;
@@ -183,13 +183,23 @@ final class JsonPathUtils
         return preg_match('/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/', $value);
     }
 
+    /**
+     * Blanks out the content of string literals while keeping the offsets, so that operators and parentheses inside a literal are not mistaken for the expression's.
+     *
+     * @see https://datatracker.ietf.org/doc/rfc9535/, section 2.3.1.1
+     */
+    public static function maskStringLiterals(string $expr): string
+    {
+        return preg_replace_callback('/"(?:[^"\\\\]|\\\\.)*+"|\'(?:[^\'\\\\]|\\\\.)*+\'/s', static fn (array $matches): string => $matches[0][0].str_repeat('_', \strlen($matches[0]) - 2).$matches[0][0], $expr);
+    }
+
     public static function parseCommaSeparatedValues(string $expr): array
     {
         $parts = [];
         $current = '';
         $inQuotes = false;
         $quoteChar = null;
-        $bracketDepth = 0;
+        $depth = 0;
         $i = -1;
 
         while (null !== $char = $expr[++$i] ?? null) {
@@ -207,11 +217,11 @@ final class JsonPathUtils
                     $quoteChar = null;
                 }
             } elseif (!$inQuotes) {
-                if ('[' === $char) {
-                    ++$bracketDepth;
-                } elseif (']' === $char) {
-                    --$bracketDepth;
-                } elseif (0 === $bracketDepth && ',' === $char) {
+                if ('[' === $char || '(' === $char) {
+                    ++$depth;
+                } elseif (']' === $char || ')' === $char) {
+                    --$depth;
+                } elseif (0 === $depth && ',' === $char) {
                     $parts[] = trim($current);
                     $current = '';
 
@@ -222,7 +232,7 @@ final class JsonPathUtils
             $current .= $char;
         }
 
-        if ('' !== $current) {
+        if ('' !== $current || [] !== $parts) {
             $parts[] = trim($current);
         }
 

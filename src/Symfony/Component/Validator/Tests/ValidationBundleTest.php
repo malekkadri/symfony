@@ -18,6 +18,7 @@ use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Clock\MockClock;
 use Symfony\Component\Config\Resource\FileResource;
 use Symfony\Component\DependencyInjection\Argument\ServiceLocatorArgument;
+use Symfony\Component\DependencyInjection\Argument\TaggedIteratorArgument;
 use Symfony\Component\DependencyInjection\Compiler\MergeExtensionConfigurationPass;
 use Symfony\Component\DependencyInjection\Compiler\RemoveMissingDependenciesPass as ContainerRemoveMissingDependenciesPass;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
@@ -97,6 +98,15 @@ class ValidationBundleTest extends TestCase
     {
         $this->assertContains('setMappingCache', $this->methodCalls([]));
         $this->assertNotContains('setMappingCache', $this->methodCalls([], debug: true));
+    }
+
+    public function testValidatorCacheWarmerCollectsClassProviders()
+    {
+        $warmer = $this->load([])->getDefinition('validator.mapping.cache_warmer');
+
+        $this->assertInstanceOf(TaggedIteratorArgument::class, $warmer->getArgument(2));
+        $this->assertSame('validator.warmup_class_provider', $warmer->getArgument(2)->getTag());
+        $this->assertSame([['priority' => 25]], $warmer->getTag('kernel.cache_warmer'));
     }
 
     public function testTheMetadataIsOnlySharedOutsideDebugMode()
@@ -200,6 +210,23 @@ class ValidationBundleTest extends TestCase
         $this->assertTrue($container->hasDefinition('validator.property_info_loader'));
     }
 
+    public function testAutoMappingAcceptsTheServicesKey()
+    {
+        $container = $this->load(['auto_mapping' => [
+            'App\\Entity\\' => ['services' => []],
+            'App\\Model\\' => ['services' => ['foo', 'bar']],
+            'App\\Dto\\' => ['baz'],
+            'Foo\\',
+        ]]);
+
+        $this->assertSame([
+            'App\\Entity\\' => ['services' => []],
+            'App\\Model\\' => ['services' => ['foo', 'bar']],
+            'App\\Dto\\' => ['services' => ['baz']],
+            'Foo\\' => ['services' => []],
+        ], $container->getParameter('validator.auto_mapping'));
+    }
+
     public function testMappingPaths()
     {
         $dir = __DIR__.'/Fixtures/validation_mapping';
@@ -282,14 +309,17 @@ class ValidationBundleTest extends TestCase
         $this->assertNotContains('setMappingCache', array_column($container->getDefinition('validator.builder')->getMethodCalls(), 0));
     }
 
-    public function testDataCollectorFollowsTheProfilerInDebugMode()
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testDataCollectorFollowsTheProfiler(bool $debug)
     {
-        $container = $this->load([], debug: true, profiler: true);
+        $container = $this->load([], debug: $debug, profiler: true);
         $this->assertTrue($container->hasDefinition('data_collector.validator'));
         $this->assertTrue($container->hasDefinition('debug.validator'));
 
-        $this->assertFalse($this->load([], debug: true)->hasDefinition('data_collector.validator'));
-        $this->assertFalse($this->load([], profiler: true)->hasDefinition('data_collector.validator'));
+        $container = $this->load([], debug: $debug);
+        $this->assertFalse($container->hasDefinition('data_collector.validator'));
+        $this->assertFalse($container->hasDefinition('debug.validator'));
     }
 
     public function testValidatorService()

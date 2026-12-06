@@ -286,8 +286,8 @@ class SecurityExtension extends Extension implements PrependExtensionInterface
             }
 
             $roles = $access['roles'];
-            if ($access['allow_if']) {
-                $roles[] = $this->createExpression($container, $access['allow_if']);
+            if (null !== $access['allow_if'] && '' !== $access['allow_if']) {
+                $roles[] = $this->createExpression($container, (string) $access['allow_if']);
             }
 
             if (!array_filter($access)) {
@@ -573,6 +573,10 @@ class SecurityExtension extends Extension implements PrependExtensionInterface
         // Authentication listeners
         $firewallAuthenticationProviders = [];
         [$authListeners, $defaultEntryPoint] = $this->createAuthenticationListeners($container, $id, $firewall, $firewallAuthenticationProviders, $defaultProvider, $providerIds, $configuredEntryPoint);
+
+        if ($container->hasDefinition('security.listener.login_throttling.'.$id)) {
+            $container->getDefinition('security.listener.login_throttling.'.$id)->replaceArgument(3, $firewall['stateless']);
+        }
 
         // $configuredEntryPoint is resolved into a service ID and stored in $defaultEntryPoint
         $configuredEntryPoint = $defaultEntryPoint;

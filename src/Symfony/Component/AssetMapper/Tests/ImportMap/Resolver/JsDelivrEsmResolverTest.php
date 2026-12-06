@@ -411,6 +411,77 @@ class JsDelivrEsmResolverTest extends TestCase
             ],
         ];
 
+        yield 'files referenced by every extra css file are downloaded' => [
+            ['jquery-ui/themes/base/all.css' => self::createRemoteEntry('jquery-ui/themes/base/all.css', '1.14.1', ImportMapType::CSS)],
+            [
+                [
+                    'url' => '/jquery-ui@1.14.1/themes/base/all.css',
+                    'body' => '@import "base.css"; @import "theme.css";',
+                ],
+                [
+                    'url' => '/jquery-ui@1.14.1/themes/base/base.css',
+                    'body' => '@import url("core.css");',
+                ],
+                [
+                    'url' => '/jquery-ui@1.14.1/themes/base/theme.css',
+                    'body' => '.ui-icon{background-image:url("images/ui-icons.png")}',
+                ],
+                [
+                    'url' => '/jquery-ui@1.14.1/themes/base/core.css',
+                    'body' => '.ui-helper-hidden{display:none}',
+                ],
+                [
+                    'url' => '/jquery-ui@1.14.1/themes/base/images/ui-icons.png',
+                    'body' => 'png contents',
+                ],
+            ],
+            [
+                'jquery-ui/themes/base/all.css' => [
+                    'content' => '@import "base.css"; @import "theme.css";',
+                    'dependencies' => [],
+                    'extraFiles' => [
+                        '/themes/base/base.css' => '@import url("core.css");',
+                        '/themes/base/theme.css' => '.ui-icon{background-image:url("images/ui-icons.png")}',
+                        '/themes/base/core.css' => '.ui-helper-hidden{display:none}',
+                        '/themes/base/images/ui-icons.png' => 'png contents',
+                    ],
+                ],
+            ],
+        ];
+
+        yield 'css files referenced several times are downloaded once' => [
+            ['some-css-package/dist/main.css' => self::createRemoteEntry('some-css-package/dist/main.css', '1.0.0', ImportMapType::CSS)],
+            [
+                [
+                    'url' => '/some-css-package@1.0.0/dist/main.css',
+                    'body' => '@import "a.css"; @import "b.css"; .x{background:url("icon.svg")} .y{background:url("icon.svg")}',
+                ],
+                [
+                    'url' => '/some-css-package@1.0.0/dist/a.css',
+                    'body' => '@import "b.css"; @import "main.css";',
+                ],
+                [
+                    'url' => '/some-css-package@1.0.0/dist/b.css',
+                    'body' => '@import "a.css";',
+                ],
+                [
+                    'url' => '/some-css-package@1.0.0/dist/icon.svg',
+                    'body' => '<svg></svg>',
+                ],
+            ],
+            [
+                'some-css-package/dist/main.css' => [
+                    'content' => '@import "a.css"; @import "b.css"; .x{background:url("icon.svg")} .y{background:url("icon.svg")}',
+                    'dependencies' => [],
+                    'extraFiles' => [
+                        '/dist/a.css' => '@import "b.css"; @import "main.css";',
+                        '/dist/b.css' => '@import "a.css";',
+                        '/dist/icon.svg' => '<svg></svg>',
+                    ],
+                ],
+            ],
+        ];
+
         yield 'multiple files' => [
             [
                 'lodash' => self::createRemoteEntry('lodash', version: '1.2.3'),
@@ -475,6 +546,72 @@ class JsDelivrEsmResolverTest extends TestCase
                     'dependencies' => [],
                     'extraFiles' => [
                         '/chunk/calendar.js' => 'export class Calendar {}',
+                    ],
+                ],
+            ],
+        ];
+
+        yield 'relative imports of every extra file are downloaded' => [
+            ['fullcalendar' => self::createRemoteEntry('fullcalendar', '7.0.0', ImportMapType::JS, 'fullcalendar/index.js', false)],
+            [
+                [
+                    'url' => '/fullcalendar@7.0.0/index.js',
+                    'body' => 'import { A } from "./chunks/a.js"; import { B } from "./chunks/b.js";',
+                ],
+                [
+                    'url' => '/fullcalendar@7.0.0/chunks/a.js',
+                    'body' => 'import { C } from "./c.js"; export const A = C;',
+                ],
+                [
+                    'url' => '/fullcalendar@7.0.0/chunks/b.js',
+                    'body' => 'import { D } from "./d.js"; export const B = D;',
+                ],
+                [
+                    'url' => '/fullcalendar@7.0.0/chunks/c.js',
+                    'body' => 'export const C = 1;',
+                ],
+                [
+                    'url' => '/fullcalendar@7.0.0/chunks/d.js',
+                    'body' => 'export const D = 2;',
+                ],
+            ],
+            [
+                'fullcalendar' => [
+                    'content' => 'import { A } from "./chunks/a.js"; import { B } from "./chunks/b.js";',
+                    'dependencies' => [],
+                    'extraFiles' => [
+                        '/chunks/a.js' => 'import { C } from "./c.js"; export const A = C;',
+                        '/chunks/b.js' => 'import { D } from "./d.js"; export const B = D;',
+                        '/chunks/c.js' => 'export const C = 1;',
+                        '/chunks/d.js' => 'export const D = 2;',
+                    ],
+                ],
+            ],
+        ];
+
+        yield 'extra files that import each other are downloaded once' => [
+            ['fullcalendar' => self::createRemoteEntry('fullcalendar', '7.0.0', ImportMapType::JS, 'fullcalendar/index.js', false)],
+            [
+                [
+                    'url' => '/fullcalendar@7.0.0/index.js',
+                    'body' => 'import { A } from "./chunks/a.js"; import { B } from "./chunks/b.js";',
+                ],
+                [
+                    'url' => '/fullcalendar@7.0.0/chunks/a.js',
+                    'body' => 'import { B } from "./b.js"; import { Calendar } from "../index.js"; export const A = 1;',
+                ],
+                [
+                    'url' => '/fullcalendar@7.0.0/chunks/b.js',
+                    'body' => 'import { A } from "./a.js"; export const B = 2;',
+                ],
+            ],
+            [
+                'fullcalendar' => [
+                    'content' => 'import { A } from "./chunks/a.js"; import { B } from "./chunks/b.js";',
+                    'dependencies' => [],
+                    'extraFiles' => [
+                        '/chunks/a.js' => 'import { B } from "./b.js"; import { Calendar } from "../index.js"; export const A = 1;',
+                        '/chunks/b.js' => 'import { A } from "./a.js"; export const B = 2;',
                     ],
                 ],
             ],
@@ -645,6 +782,78 @@ class JsDelivrEsmResolverTest extends TestCase
             '/font/fonts/bootstrap-icons.woff' => 'woff font contents',
             '/font/fonts/bootstrap-icons.woff-fake-dot-slash' => 'woff font fake dot slash contents',
             '/fonts/bootstrap-icons.woff-fake-dot-dot-slash' => 'woff font fake dot dot slash contents',
+        ]);
+    }
+
+    public function testDownloadCssFileAtPackageRootWithUrlReferences()
+    {
+        $expectedRequests = [
+            [
+                'url' => '/npm/some-css-package@1.0.0',
+                'body' => '@font-face{src:url("fonts/a.woff2") format("woff2"),url("../b.woff2") format("woff2")}',
+            ],
+            [
+                'url' => '/npm/some-css-package@1.0.0/fonts/a.woff2',
+                'body' => 'a font contents',
+            ],
+            [
+                'url' => '/npm/some-css-package@1.0.0/b.woff2',
+                'body' => 'b font contents',
+            ],
+        ];
+        $responses = [];
+        foreach ($expectedRequests as $expectedRequest) {
+            $responses[] = function ($method, $url) use ($expectedRequest) {
+                $this->assertSame('GET', $method);
+                $this->assertStringEndsWith($expectedRequest['url'], $url);
+
+                return new MockResponse($expectedRequest['body']);
+            };
+        }
+
+        $httpClient = new MockHttpClient($responses);
+
+        $provider = new JsDelivrEsmResolver($httpClient);
+        $actualReturn = $provider->downloadPackages([
+            'some-css-package' => self::createRemoteEntry('some-css-package', version: '1.0.0', type: ImportMapType::CSS),
+        ]);
+        $this->assertSame(\count($responses), $httpClient->getRequestsCount());
+
+        $this->assertSame([
+            '/fonts/a.woff2' => 'a font contents',
+            '/b.woff2' => 'b font contents',
+        ], $actualReturn['some-css-package']['extraFiles']);
+    }
+
+    public function testResolvePackagesRejectsDotSegmentsInImports()
+    {
+        $httpClient = new MockHttpClient(static fn ($method, $url) => match (true) {
+            str_contains($url, '/resolved') => new MockResponse(json_encode(['version' => '1.0.0'])),
+            str_contains($url, '/entrypoints') => new MockResponse(json_encode(['entrypoints' => []])),
+            default => new MockResponse('import "/npm/foo@1.0.0/../../bar@1.0.0/bar.js/+esm";'),
+        });
+
+        $provider = new JsDelivrEsmResolver($httpClient);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('Invalid import "foo/../../bar@1.0.0/bar.js": "." and ".." path segments are not allowed.');
+
+        $provider->resolvePackages([new PackageRequireOptions('foo')]);
+    }
+
+    public function testDownloadPackagesRejectsDotSegmentsInImports()
+    {
+        $httpClient = new MockHttpClient([
+            new MockResponse('import "/npm/foo@1.0.0/../../bar@1.0.0/bar.js/+esm";'),
+        ]);
+
+        $provider = new JsDelivrEsmResolver($httpClient);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('Invalid import "foo/../../bar@1.0.0/bar.js": "." and ".." path segments are not allowed.');
+
+        $provider->downloadPackages([
+            'foo' => self::createRemoteEntry('foo', version: '1.0.0'),
         ]);
     }
 

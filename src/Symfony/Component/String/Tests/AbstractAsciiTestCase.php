@@ -294,6 +294,8 @@ abstract class AbstractAsciiTestCase extends TestCase
     public static function provideIndexOfLast(): array
     {
         return [
+            [4, 'abcdefghij', ['b', 'j', 'e'], -5],
+            [4, 'abcdefghij', ['e', 'j', 'b'], -5],
             [null, 'abc', '', 0],
             [null, 'abc', '', -2],
             [null, 'elegant', 'z', -1],
@@ -1002,6 +1004,16 @@ abstract class AbstractAsciiTestCase extends TestCase
         $this->assertEquals(static::createFromString($expected), $result);
     }
 
+    public function testBeforeAndAfterLastWithMultipleNeedlesAndNegativeOffset()
+    {
+        $string = static::createFromString('abcdefghij');
+
+        foreach ([['b', 'j', 'e'], ['e', 'j', 'b']] as $needles) {
+            $this->assertSame('abcd', $string->beforeLast($needles, false, -5)->toString());
+            $this->assertSame('fghij', $string->afterLast($needles, false, -5)->toString());
+        }
+    }
+
     public static function provideBeforeAfterLast()
     {
         return [
@@ -1157,6 +1169,8 @@ abstract class AbstractAsciiTestCase extends TestCase
             ['XMLHttpRequest', 'XMLHttpRequest'],
             ['IOError', 'IOError'],
             ['iPhone', 'iPhone'],
+            ['iOS', 'iOS'],
+            ['aJSON', 'aJSON'],
         ];
     }
 
@@ -1197,7 +1211,27 @@ abstract class AbstractAsciiTestCase extends TestCase
             ['url_value', 'URLValue'],
             ['io_error', 'IOError'],
             ['symfony5', 'SYMFONY5'],
+            ['abbr_value', 'ABBRValue'],
+            ['a_json_data', 'aJSONData'],
+            ['parse_url_now', 'parseURLNow'],
+            ['https_connection', 'HTTPSConnection'],
+            ['abcdefghij', 'ABCDEFGHIJ'],
+            ['i_os', 'iOS'],
+            ['a_json', 'aJSON'],
         ];
+    }
+
+    public function testSnakeWithLongUppercaseRun()
+    {
+        // a pattern that gives an uppercase run back one letter at a time exceeds a low limit
+        $backtrackLimit = ini_set('pcre.backtrack_limit', '1000');
+
+        try {
+            $this->assertEquals(static::createFromString(str_repeat('a', 2000)), static::createFromString(str_repeat('A', 2000))->snake());
+            $this->assertEquals(static::createFromString(str_repeat('a', 2000).'_ab'), static::createFromString(str_repeat('A', 2001).'b')->snake());
+        } finally {
+            ini_set('pcre.backtrack_limit', $backtrackLimit);
+        }
     }
 
     #[DataProvider('provideKebab')]
@@ -1224,6 +1258,7 @@ abstract class AbstractAsciiTestCase extends TestCase
             ['symfony-is-great', 'symfonyIsGREAT'],
             ['symfony-is-really-great', 'symfonyIsREALLYGreat'],
             ['symfony', 'SYMFONY'],
+            ['i-os', 'iOS'],
         ];
     }
 

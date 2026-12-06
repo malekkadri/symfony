@@ -20,6 +20,7 @@ use Symfony\Bundle\SecurityBundle\DependencyInjection\Security\Factory\FirewallL
 use Symfony\Bundle\SecurityBundle\DependencyInjection\Security\UserProvider\UserProviderFactoryInterface;
 use Symfony\Bundle\SecurityBundle\DependencyInjection\SecurityExtension;
 use Symfony\Bundle\SecurityBundle\Routing\SecurityRouteLoader;
+use Symfony\Bundle\SecurityBundle\Security\FirewallContext;
 use Symfony\Bundle\SecurityBundle\Security\TestBrowserAccessTokenAuthenticator;
 use Symfony\Bundle\SecurityBundle\SecurityBundle;
 use Symfony\Bundle\SecurityBundle\Tests\DependencyInjection\Fixtures\UserProviderFactory\CustomProviderFactory;
@@ -40,8 +41,10 @@ use Symfony\Component\ExpressionLanguage\Expression;
 use Symfony\Component\ExpressionLanguage\ExpressionLanguage;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\JsonMockResponse;
+use Symfony\Component\HttpFoundation\RateLimiter\RequestRateLimiterInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestMatcher\PathRequestMatcher;
+use Symfony\Component\HttpFoundation\RequestMatcherInterface;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Event\ControllerArgumentsEvent;
 use Symfony\Component\HttpKernel\HttpKernelInterface;
@@ -1054,6 +1057,89 @@ class SecurityExtensionTest extends TestCase
         $container->compile();
     }
 
+    #[DataProvider('provideFalsyAllowIf')]
+    public function testFalsyAllowIfIsKeptAsAnExpression($allowIf, string $expectedExpression)
+    {
+        $container = $this->getRawContainer();
+        $container->setParameter('closed', false);
+
+        $container->loadFromExtension('security', [
+            'providers' => [
+                'default' => ['id' => 'foo'],
+            ],
+            'firewalls' => [
+                'some_firewall' => [
+                    'pattern' => '/.*',
+                    'http_basic' => [],
+                ],
+            ],
+            'access_control' => [
+                ['path' => '/', 'allow_if' => $allowIf],
+            ],
+        ]);
+
+        $container->compile();
+        $args = $container->getDefinition('security.access_map')->getMethodCalls()[0][1];
+        $this->assertCount(1, $args[1]);
+        $this->assertSame($expectedExpression, $container->getDefinition((string) $args[1][0])->getArgument(0));
+    }
+
+    public static function provideFalsyAllowIf(): iterable
+    {
+        yield 'false' => [false, 'false'];
+        yield 'true' => [true, 'true'];
+        yield 'int 0' => [0, '0'];
+        yield 'string 0' => ['0', '0'];
+        yield 'parameter' => ['%closed%', 'false'];
+    }
+
+    public function testAccessControlRuleRestrictedToGetAppliesToHeadRequests()
+    {
+        $container = $this->getRawContainer();
+        $container->loadFromExtension('security', [
+            'providers' => [
+                'default' => ['id' => 'foo'],
+            ],
+            'firewalls' => [
+                'main' => ['pattern' => '^/', 'http_basic' => []],
+            ],
+            'access_control' => [
+                ['path' => '^/admin', 'roles' => 'ROLE_ADMIN', 'methods' => ['GET']],
+                ['path' => '^/upload', 'roles' => 'ROLE_USER', 'methods' => ['POST']],
+            ],
+        ]);
+        $container->compile();
+
+        [$adminRule, $uploadRule] = $container->getDefinition('security.access_map')->getMethodCalls();
+
+        $matcher = $this->createRequestMatcher($container, $adminRule[1][0]);
+        $this->assertTrue($matcher->matches(Request::create('/admin', 'GET')));
+        $this->assertTrue($matcher->matches(Request::create('/admin', 'HEAD')));
+
+        $matcher = $this->createRequestMatcher($container, $uploadRule[1][0]);
+        $this->assertFalse($matcher->matches(Request::create('/upload', 'HEAD')));
+        $this->assertTrue($matcher->matches(Request::create('/upload', 'POST')));
+    }
+
+    private function createRequestMatcher(ContainerBuilder $container, $reference): RequestMatcherInterface
+    {
+        $definition = $container->getDefinition((string) $reference);
+        $class = $definition->getClass();
+        $arguments = [];
+
+        foreach ($definition->getArguments() as $argument) {
+            if (\is_array($argument)) {
+                $argument = array_map(fn ($child) => $child instanceof Reference ? $this->createRequestMatcher($container, $child) : $child, $argument);
+            } elseif ($argument instanceof Reference) {
+                $argument = $this->createRequestMatcher($container, $argument);
+            }
+
+            $arguments[] = $argument;
+        }
+
+        return new $class(...$arguments);
+    }
+
     public function testRegisterTheUserProviderAlias()
     {
         $container = $this->getRawContainer();
@@ -1596,6 +1682,33 @@ class SecurityExtensionTest extends TestCase
         $container->compile();
 
         $this->assertTrue($container->has('security.listener.session.'.$firewallId));
+    }
+
+    public function testLoginThrottlingListenerKnowsWhetherItsFirewallIsStateless()
+    {
+        $container = $this->getRawContainer();
+        $container->register('app.rate_limiter', RequestRateLimiterInterface::class);
+
+        $container->loadFromExtension('security', [
+            'firewalls' => [
+                'api' => [
+                    'pattern' => '^/api',
+                    'stateless' => true,
+                    'http_basic' => true,
+                    'login_throttling' => ['limiter' => 'app.rate_limiter'],
+                ],
+                'main' => [
+                    'pattern' => '/.*',
+                    'http_basic' => true,
+                    'login_throttling' => ['limiter' => 'app.rate_limiter'],
+                ],
+            ],
+        ]);
+
+        $container->compile();
+
+        $this->assertTrue($container->getDefinition('security.listener.login_throttling.api')->getArgument(3));
+        $this->assertFalse($container->getDefinition('security.listener.login_throttling.main')->getArgument(3));
     }
 
     public function testFirewallsSharingAContextDispatchOnTheirOwnEventDispatcher()
@@ -2300,6 +2413,47 @@ class SecurityExtensionTest extends TestCase
         $container->compile();
 
         $this->assertTrue($container->hasDefinition('security.authenticator.oidc_login.main'));
+    }
+
+    public function testFirewallOptionsResolveEnvVars()
+    {
+        $container = $this->getRawContainer();
+        $container->setParameter('env(SECURITY_FLAG)', '0');
+        $container->setParameter('env(SECURITY_USER_CHECKER)', 'security.user_checker');
+        $container->loadFromExtension('security', [
+            'firewalls' => [
+                'disabled' => ['security' => '%env(bool:SECURITY_FLAG)%'],
+                'main' => [
+                    'stateless' => '%env(bool:SECURITY_FLAG)%',
+                    'lazy' => '%env(bool:SECURITY_FLAG)%',
+                    'user_checker' => '%env(SECURITY_USER_CHECKER)%',
+                    'user_checker_on_refresh' => '%env(bool:SECURITY_FLAG)%',
+                    'http_basic' => true,
+                ],
+            ],
+        ]);
+
+        $container->compile();
+
+        $this->assertFalse($container->hasDefinition('security.authenticator.manager.disabled'));
+        $this->assertTrue($container->hasDefinition('security.listener.session.main'));
+        $this->assertFalse($container->hasDefinition('security.listener.user_checker_on_refresh.main'));
+        $this->assertSame('security.user_checker', (string) $container->getAlias('security.user_checker.main'));
+        $this->assertSame(FirewallContext::class, $container->getDefinition('security.firewall.map.context.main')->getClass());
+    }
+
+    public function testSecurityErrorLevelResolvesEnvVars()
+    {
+        $container = $this->getRawContainer();
+        $container->setParameter('env(SECURITY_ERROR_LEVEL)', 'all');
+        $container->loadFromExtension('security', [
+            'expose_security_errors' => '%env(SECURITY_ERROR_LEVEL)%',
+            'firewalls' => ['main' => ['http_basic' => true]],
+        ]);
+
+        $container->compile();
+
+        $this->assertFalse($container->hasDefinition('security.listener.user_not_found_password_check.main'));
     }
 
     #[DataProvider('provideOidcDiscoveryEnvironmentVariables')]

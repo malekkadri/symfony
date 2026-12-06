@@ -168,7 +168,7 @@ class SerializerTest extends TestCase
 
         $this->expectException(UnexpectedValueException::class);
 
-        $this->assertTrue($serializer->normalize(new \stdClass(), 'json'));
+        $serializer->normalize(new \stdClass(), 'json');
     }
 
     public function testDenormalizeNoMatch()
@@ -195,7 +195,7 @@ class SerializerTest extends TestCase
 
         $this->expectException(UnexpectedValueException::class);
 
-        $this->assertTrue($serializer->denormalize(json_encode($data), 'stdClass', 'json'));
+        $serializer->denormalize(json_encode($data), 'stdClass', 'json');
     }
 
     public function testCustomNormalizerCanNormalizeCollectionsAndScalar()
@@ -1110,7 +1110,7 @@ class SerializerTest extends TestCase
                 ],
                 'path' => 'dateTimeZone',
                 'useMessageForUser' => true,
-                'message' => 'The data is either an empty string or null, you should pass a string that can be parsed as a DateTimeZone.',
+                'message' => 'The data is either not a string or an empty string, you should pass a string that can be parsed as a DateTimeZone.',
             ],
             [
                 'currentType' => 'null',
@@ -2174,6 +2174,27 @@ class SerializerTest extends TestCase
         $this->expectException(PartialDenormalizationException::class);
 
         $serializer->denormalize($data, DummyWithVariadicParameter::class);
+    }
+
+    #[DataProvider('provideCollectDenormalizationErrorsDisabled')]
+    public function testCollectDenormalizationErrorsDisabled(array $defaultContext, array $context)
+    {
+        $data = ['variadic' => ['a random string']];
+        $serializer = new Serializer([new UidNormalizer(), new ObjectNormalizer()], [], $defaultContext);
+
+        $this->expectException(NotNormalizableValueException::class);
+
+        $serializer->denormalize($data, DummyWithVariadicParameter::class, null, $context);
+    }
+
+    public static function provideCollectDenormalizationErrorsDisabled(): iterable
+    {
+        yield 'false in context' => [[], [DenormalizerInterface::COLLECT_DENORMALIZATION_ERRORS => false]];
+        yield 'false in default context' => [[DenormalizerInterface::COLLECT_DENORMALIZATION_ERRORS => false], []];
+        yield 'false in context overrides true in default context' => [
+            [DenormalizerInterface::COLLECT_DENORMALIZATION_ERRORS => true],
+            [DenormalizerInterface::COLLECT_DENORMALIZATION_ERRORS => false],
+        ];
     }
 
     public function testDenormalizationFailsWithMultipleErrorsInDefaultContext()
