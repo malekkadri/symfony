@@ -166,7 +166,10 @@ final class Router extends BaseRouter implements WarmableInterface, ServiceSubsc
      */
     private function resolveLocalizedHosts(RouteCollection $collection): void
     {
-        foreach ($collection->all() as $name => $route) {
+        $routes = $collection->all();
+        $localizedCollections = [];
+
+        foreach ($routes as $name => $route) {
             if (!preg_match('/^%([^%\s]+)%$/D', $route->getHost(), $matches) || str_starts_with($matches[1], 'env(')) {
                 continue;
             }
@@ -188,9 +191,30 @@ final class Router extends BaseRouter implements WarmableInterface, ServiceSubsc
             $localizedRoutes->add($name, $route, $collection->getPriority($name) ?? 0);
             $this->addHost($localizedRoutes, $hosts);
 
-            $collection->remove($name);
-            $collection->addCollection($localizedRoutes);
+            $localizedCollections[$name] = $localizedRoutes;
         }
+
+        if (!$localizedCollections) {
+            return;
+        }
+
+        // Preserve the order of routes with the same priority.
+        $orderedRoutes = new RouteCollection();
+        foreach ($routes as $name => $route) {
+            if (!isset($localizedCollections[$name])) {
+                $orderedRoutes->add($name, $route, $collection->getPriority($name) ?? 0);
+                continue;
+            }
+
+            $localizedRoutes = $localizedCollections[$name];
+            if (null === $localizedRoutes->get($name)) {
+                $collection->remove($name);
+            }
+
+            $orderedRoutes->addCollection($localizedRoutes);
+        }
+
+        $collection->addCollection($orderedRoutes);
     }
 
     /**
