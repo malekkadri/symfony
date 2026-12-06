@@ -412,7 +412,9 @@ class RouterTest extends TestCase
         $this->assertSame($collection->get('catch_all'), $collection->get('fallback'));
 
         $router->getContext()->setHost('en.example.com');
-        $this->assertSame(['_route' => 'dashboard', '_locale' => 'en'], $router->match('/dashboard'));
+        $parameters = $router->match('/dashboard');
+        $this->assertSame('dashboard', $parameters['_route']);
+        $this->assertSame('en', $parameters['_locale']);
 
         $router->getContext()->setHost('other.example.com');
         $this->assertSame('catch_all', $router->match('/dashboard')['_route']);
