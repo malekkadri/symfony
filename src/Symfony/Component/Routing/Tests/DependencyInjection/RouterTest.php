@@ -389,6 +389,35 @@ class RouterTest extends TestCase
         $this->assertContainsEquals(new ContainerParametersResource(['routing.hosts' => $hosts]), $collection->getResources());
     }
 
+    public function testLocalizedHostsPreserveRouteOrder()
+    {
+        $routes = new RouteCollection();
+        $routes->add('home', new Route('/'));
+        $route = new Route('/dashboard');
+        $route->setHost('%routing.hosts%');
+        $routes->add('dashboard', $route);
+        $routes->add('catch_all', new Route('/{path}', [], ['path' => '.*']));
+        $routes->addAlias('fallback', 'catch_all');
+
+        $router = new Router(
+            $this->getPsr11ServiceContainer($routes),
+            'foo',
+            [],
+            null,
+            $this->getParameterBag(['routing.hosts' => ['ar' => 'ar.example.com', 'en' => 'en.example.com']]),
+        );
+
+        $collection = $router->getRouteCollection();
+        $this->assertSame(['home', 'dashboard.ar', 'dashboard.en', 'catch_all'], array_keys($collection->all()));
+        $this->assertSame($collection->get('catch_all'), $collection->get('fallback'));
+
+        $router->getContext()->setHost('en.example.com');
+        $this->assertSame(['_route' => 'dashboard', '_locale' => 'en'], $router->match('/dashboard'));
+
+        $router->getContext()->setHost('other.example.com');
+        $this->assertSame('catch_all', $router->match('/dashboard')['_route']);
+    }
+
     public function testLocalizedHostsFromContainerParameterWithExistingLocale()
     {
         $routes = new RouteCollection();
